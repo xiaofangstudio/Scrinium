@@ -1,0 +1,22 @@
+# ===== 依赖 / 构建产物 =====
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# ===== 临时 / 日志 =====
+*.log
+_build.log
+tmp-*/
+.smoke/
+.workbuddy/
+
+# ===== e2e / CDP 临时工程 =====
+tmp-e2e/
+*.bak
+
+# ---- 无头浏览器 / WebView2 运行缓存（体积巨大且常被占用，不入库） ----
+review-*/edge-headless/
+review-*/edge-headless*/
+review-*/webview*/
+
