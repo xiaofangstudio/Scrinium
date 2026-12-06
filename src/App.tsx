@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
 
 type Entry = {
   path: string;
@@ -13,8 +16,17 @@ type Entry = {
   chars: number;
 };
 
-const EXT_TONE: Record<string, string> = {
-  docx: "word",
+type Hit = { path: string; line: number; text: string };
+
+type AppInfo = {
+  id: string;
+  name: string;
+  exe: string;
+  exts: string[];
+  ready: boolean;
+};
+
+const EXT_TONE: Record<string, string> = {  docx: "word",
   txt: "text",
   md: "text",
   xlsx: "sheet",
@@ -72,6 +84,117 @@ function highlight(text: string, query: string) {
   return parts;
 }
 
+function renderMarkdown(text: string): string {
+  const html = marked.parse(text, { gfm: true, breaks: false, async: false }) as string;
+  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+}
+
+const PINS_KEY = "scrinium.pins.v1";
+const TAGS_KEY = "scrinium.tags.v1";
+const FOLDER_KEY = "scrinium.folder.v1";
+const VIEW_KEY = "scrinium.view.v1";
+const ACTIVE_KEY = "scrinium.active.v1";
+
+type KindKey = "all" | "doc" | "sheet" | "slide" | "pdf" | "image" | "pin" | "other";
+type SortKey = "time" | "name" | "size" | "chars";
+
+const OPENWITH_KEY = "scrinium.openwith.v1";
+
+function loadOpenPrefs(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(OPENWITH_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : {};
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOpenPrefs(value: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(OPENWITH_KEY, JSON.stringify(value));
+  } catch {
+    /* 忽略本地存储异常 */
+  }
+}
+
+function loadView(): { kind: KindKey; sortKey: SortKey; sortDesc: boolean } {
+  const fallback = { kind: "all" as KindKey, sortKey: "time" as SortKey, sortDesc: true };
+  try {
+    const raw = window.localStorage.getItem(VIEW_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<{ kind: KindKey; sortKey: SortKey; sortDesc: boolean }>;
+    const kind = ["all", "doc", "sheet", "slide", "pdf", "image", "pin", "other"].includes(String(parsed.kind))
+      ? (parsed.kind as KindKey)
+      : fallback.kind;
+    const sortKey = ["time", "name", "size", "chars"].includes(String(parsed.sortKey))
+      ? (parsed.sortKey as SortKey)
+      : fallback.sortKey;
+    return { kind, sortKey, sortDesc: typeof parsed.sortDesc === "boolean" ? parsed.sortDesc : true };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveView(value: { kind: KindKey; sortKey: SortKey; sortDesc: boolean }): void {
+  try {
+    window.localStorage.setItem(VIEW_KEY, JSON.stringify(value));
+  } catch {
+    /* 忽略本地存储异常 */
+  }
+}
+
+function loadFolder(): string {
+  try {
+    return window.localStorage.getItem(FOLDER_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function loadTags(): Record<string, string[]> {
+  try {
+    const raw = window.localStorage.getItem(TAGS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, string[]> = {};
+    for (const [path, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      const list = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+      if (list.length > 0) out[path] = list.slice(0, 8);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveTags(value: Record<string, string[]>): void {
+  try {
+    window.localStorage.setItem(TAGS_KEY, JSON.stringify(value));
+  } catch {
+    /* 忽略本地存储异常 */
+  }
+}
+
+function loadPins(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(PINS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function savePins(value: Set<string>): void {
+  try {
+    window.localStorage.setItem(PINS_KEY, JSON.stringify(Array.from(value).slice(0, 200)));
+  } catch {
+    /* 忽略本地存储异常 */
+  }
+}
+
 function loadRecent(): string[] {
   try {
     const raw = window.localStorage.getItem(RECENT_KEY);
@@ -94,9 +217,9 @@ export default function App() {
   const [folder, setFolder] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
   const [query, setQuery] = useState("");
-  const [kind, setKind] = useState<"all" | "doc" | "sheet" | "slide" | "pdf" | "other">("all");
-  const [sortKey, setSortKey] = useState<"time" | "name" | "size" | "chars">("time");
-  const [sortDesc, setSortDesc] = useState(true);
+  const [kind, setKind] = useState<KindKey>(() => loadView().kind);
+  const [sortKey, setSortKey] = useState<SortKey>(() => loadView().sortKey);
+  const [sortDesc, setSortDesc] = useState(() => loadView().sortDesc);
   const [activePath, setActivePath] = useState("");
   const [preview, setPreview] = useState("");
   const [busy, setBusy] = useState(false);
@@ -106,11 +229,42 @@ export default function App() {
   const [hitIndex, setHitIndex] = useState(0);
   const [hitCount, setHitCount] = useState(0);
   const [deepHits, setDeepHits] = useState<Set<string> | null>(null);
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [mdMode, setMdMode] = useState<"doc" | "raw">("doc");
+  const [pins, setPins] = useState<Set<string>>(() => loadPins());
+  const [tags, setTags] = useState<Record<string, string[]>>(() => loadTags());
+  const [tagInput, setTagInput] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchTag, setBatchTag] = useState("");
+  const [dirFilter, setDirFilter] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("scrinium.dir.v1") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [apps, setApps] = useState<AppInfo[]>([]);
+  const [picker, setPicker] = useState(false);
+  const [showApps, setShowApps] = useState(false);
+  const [prefs, setPrefs] = useState<Record<string, string>>(() => loadOpenPrefs());
+  const [pendingOpen, setPendingOpen] = useState("");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      const saved = window.localStorage.getItem("scrinium.theme.v1");
+      if (saved === "dark" || saved === "light") return saved;
+    } catch {
+      /* 忽略 */
+    }
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  });
   const noticeTimer = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const moveRef = useRef<(step: number) => void>(() => {});
   const openRef = useRef<() => void>(() => {});
-
+  const activePathRef = useRef("");
+  const folderRef = useRef("");
   const say = useCallback((text: string) => {
     setNotice(text);
     window.clearTimeout(noticeTimer.current);
@@ -156,13 +310,22 @@ export default function App() {
         const root = /[^\\/]+\.[^\\/]{1,8}$/.test(target) ? target.replace(/[\\/][^\\/]+$/, "") : target;
         setEntries(list);
         setFolder(root);
-        setActivePath("");
-        setPreview("");
+        const keep = activePathRef.current;
+        if (!keep || !list.some((item) => item.path === keep)) {
+          setActivePath("");
+          setPreview("");
+        }
         setRecent((previous) => {
           const next = [root, ...previous.filter((item) => item !== root)].slice(0, 6);
           saveRecent(next);
           return next;
         });
+        try {
+          window.localStorage.setItem(FOLDER_KEY, root);
+        } catch {
+          /* 忽略本地存储异常 */
+        }
+        await invoke("watch_folder", { path: root }).catch(() => undefined);
         say(`已收录 ${list.length} 个文档`);
       } catch (error) {
         say(`读取失败：${String(error)}`);
@@ -172,6 +335,63 @@ export default function App() {
     },
     [say],
   );
+
+  useEffect(() => {
+    invoke<AppInfo[]>("sibling_apps")
+      .then((list) => setApps(list))
+      .catch(() => undefined);
+    invoke<string | null>("take_open_request")
+      .then((target) => {
+        if (!target) return;
+        setPendingOpen(target);
+        void scanFolder(target.replace(/[\\/][^\\/]+$/, ""));
+      })
+      .catch(() => undefined);
+  }, [scanFolder]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem("scrinium.theme.v1", theme);
+    } catch {
+      /* 忽略 */
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    saveView({ kind, sortKey, sortDesc });
+  }, [kind, sortDesc, sortKey]);
+
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    const last = loadFolder();
+    if (last) void scanFolder(last);
+  }, [scanFolder]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let timer = 0;
+    let gone = false;
+    listen("scrinium://changed", () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const current = folderRef.current;
+        if (current) void scanFolder(current);
+      }, 700);
+    })
+      .then((fn) => {
+        if (gone) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [scanFolder]);
 
   const pickFolder = useCallback(async () => {
     const picked = await openDialog({ directory: true, multiple: false, title: "选择要收录的文件夹" });
@@ -185,9 +405,23 @@ export default function App() {
       { key: "sheet", label: "表格" },
       { key: "slide", label: "演示" },
       { key: "pdf", label: "PDF" },
+      { key: "image", label: "图片" },
       { key: "other", label: "其他" },
+      { key: "pin", label: "收藏" },
     ] as const,
     [],
+  );
+
+  const relDir = useCallback(
+    (path: string): string => {
+      if (!folder) return "";
+      const root = folder.replace(/[\\/]+$/, "");
+      if (!path.startsWith(root)) return "";
+      const rest = path.slice(root.length).replace(/^[\\/]+/, "");
+      const cut = Math.max(rest.lastIndexOf("\\"), rest.lastIndexOf("/"));
+      return cut > 0 ? rest.slice(0, cut).replace(/[\\/]/g, " / ") : "";
+    },
+    [folder],
   );
 
   const kindOf = (ext: string): string => {
@@ -195,17 +429,28 @@ export default function App() {
     if (["xls", "xlsx", "csv"].includes(ext)) return "sheet";
     if (["ppt", "pptx"].includes(ext)) return "slide";
     if (ext === "pdf") return "pdf";
+    if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tif", "tiff"].includes(ext)) return "image";
     return "other";
   };
 
   const filtered = useMemo(() => {
     const terms = termsOf(query);
     const rows = entries.filter((item) => {
-      if (kind !== "all" && kindOf(item.ext) !== kind) return false;
+      if (kind === "pin") {
+        if (!pins.has(item.path)) return false;
+      } else if (kind !== "all" && kindOf(item.ext) !== kind) {
+        return false;
+      }
+      if (dirFilter) {
+        const dir = relDir(item.path);
+        if (dir !== dirFilter && !dir.startsWith(`${dirFilter} / `)) return false;
+      }
+      if (tagFilter && !(tags[item.path] ?? []).includes(tagFilter)) return false;
       if (terms.length === 0) return true;
       const name = item.name.toLowerCase();
       const ext = item.ext.toLowerCase();
-      const byName = terms.every((term) => name.includes(term) || ext.includes(term));
+      const dir = relDir(item.path).toLowerCase();
+      const byName = terms.every((term) => name.includes(term) || ext.includes(term) || dir.includes(term));
       if (byName) return true;
       if (deepHits) return deepHits.has(item.path);
       const body = item.preview.toLowerCase();
@@ -219,7 +464,37 @@ export default function App() {
     };
     const sorted = [...rows].sort((a, b) => (sortDesc ? compare(b, a) : compare(a, b)));
     return sorted;
-  }, [deepHits, entries, kind, query, sortDesc, sortKey]);
+  }, [deepHits, dirFilter, entries, kind, pins, query, relDir, sortDesc, sortKey, tagFilter, tags]);
+
+  const tree = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of entries) {
+      const dir = relDir(item.path);
+      if (!dir) continue;
+      const parts = dir.split(" / ");
+      for (let depth = 1; depth <= parts.length; depth += 1) {
+        const key = parts.slice(0, depth).join(" / ");
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-Hans-CN"));
+  }, [entries, relDir]);
+
+  const pickDir = useCallback((dir: string) => {
+    setDirFilter(dir);
+    try {
+      if (dir) window.localStorage.setItem("scrinium.dir.v1", dir);
+      else window.localStorage.removeItem("scrinium.dir.v1");
+    } catch {
+      // 忽略存储失败
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!dirFilter) return;
+    if (tree.some(([key]) => key === dirFilter)) return;
+    setDirFilter("");
+  }, [dirFilter, tree]);
 
   useEffect(() => {
     const terms = termsOf(query);
@@ -237,6 +512,28 @@ export default function App() {
           if (alive) setDeepHits(null);
         });
     }, 260);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [entries, query]);
+
+  useEffect(() => {
+    const terms = termsOf(query);
+    if (terms.length === 0 || entries.length === 0) {
+      setHits([]);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      invoke<Hit[]>("search_hits", { paths: entries.slice(0, 2000).map((item) => item.path), terms, limit: 24 })
+        .then((rows) => {
+          if (alive) setHits(rows);
+        })
+        .catch(() => {
+          if (alive) setHits([]);
+        });
+    }, 320);
     return () => {
       alive = false;
       window.clearTimeout(timer);
@@ -272,6 +569,51 @@ export default function App() {
 
   const active = useMemo(() => entries.find((item) => item.path === activePath) ?? null, [entries, activePath]);
 
+  useEffect(() => {
+    if (filtered.length === 0) return;
+    if (activePath && filtered.some((item) => item.path === activePath)) return;
+    void selectEntry(filtered[0]);
+  }, [filtered, activePath, selectEntry]);
+
+  const launchWith = useCallback(
+    async (app: AppInfo) => {
+      if (!active) return;
+      try {
+        await invoke("open_with", { exe: app.exe, path: active.path });
+        const next = { ...prefs, [active.ext]: app.id };
+        setPrefs(next);
+        saveOpenPrefs(next);
+        setPicker(false);
+        say(`已用 ${app.name} 打开`);
+      } catch (error) {
+        say(`打开失败：${String(error)}`);
+      }
+    },
+    [active, prefs, say],
+  );
+
+  useEffect(() => {
+    if (!pendingOpen || entries.length === 0) return;
+    const hit = entries.find((item) => item.path === pendingOpen);
+    if (hit) {
+      void selectEntry(hit);
+      setPendingOpen("");
+    }
+  }, [entries, pendingOpen, selectEntry]);
+
+  useEffect(() => {
+    if (activePath || entries.length === 0) return;
+    let remembered = "";
+    try {
+      remembered = window.localStorage.getItem(ACTIVE_KEY) ?? "";
+    } catch {
+      remembered = "";
+    }
+    const back = remembered ? entries.find((item) => item.path === remembered) : undefined;
+    if (back) void selectEntry(back);
+  }, [activePath, entries, selectEntry]);
+
+
   const openActive = useCallback(async () => {
     if (!active) return;
     try {
@@ -281,6 +623,50 @@ export default function App() {
     }
   }, [active, say]);
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        Boolean(target) &&
+        (target!.tagName === "INPUT" || target!.tagName === "TEXTAREA" || target!.isContentEditable);
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+        return;
+      }
+      if (event.key === "Escape") {
+        setShowApps(false);
+        setPicker(false);
+        if (typing) (target as HTMLInputElement).blur();
+        return;
+      }
+      if (typing) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (filtered.length === 0) return;
+        event.preventDefault();
+        const index = filtered.findIndex((item) => item.path === activePath);
+        const next =
+          event.key === "ArrowDown"
+            ? Math.min(filtered.length - 1, index + 1)
+            : Math.max(0, index <= 0 ? 0 : index - 1);
+        void selectEntry(filtered[next]);
+        return;
+      }
+      if (event.key === "Enter") {
+        void openActive();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activePath, filtered, openActive, selectEntry]);
+
+  useEffect(() => {
+    const row = document.querySelector(".list-body .row.active");
+    row?.scrollIntoView({ block: "nearest" });
+  }, [activePath, filtered]);
+
   const revealActive = useCallback(async () => {
     if (!active) return;
     try {
@@ -289,6 +675,68 @@ export default function App() {
       say(`定位失败：${String(error)}`);
     }
   }, [active, say]);
+
+  const copyText = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await invoke("copy_text", { text });
+        say(`${label}已复制`);
+      } catch (error) {
+        say(`复制失败：${String(error)}`);
+      }
+    },
+    [say],
+  );
+
+  useEffect(() => {
+    if (!activePath) return;
+    try {
+      window.localStorage.setItem(ACTIVE_KEY, activePath);
+    } catch {
+      /* 忽略本地存储异常 */
+    }
+  }, [activePath]);
+
+  const togglePin = useCallback((path: string) => {
+    setPins((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      savePins(next);
+      return next;
+    });
+  }, []);
+
+  const addTag = useCallback((path: string, raw: string) => {
+    const name = raw.trim().replace(/\s+/g, " ").slice(0, 16);
+    if (!name) return;
+    setTags((previous) => {
+      const list = previous[path] ?? [];
+      if (list.includes(name)) return previous;
+      const next = { ...previous, [path]: [...list, name].slice(0, 8) };
+      saveTags(next);
+      return next;
+    });
+  }, []);
+
+  const dropTag = useCallback((path: string, name: string) => {
+    setTags((previous) => {
+      const list = (previous[path] ?? []).filter((item) => item !== name);
+      const next = { ...previous };
+      if (list.length > 0) next[path] = list;
+      else delete next[path];
+      saveTags(next);
+      return next;
+    });
+  }, []);
+
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of entries) {
+      for (const name of tags[item.path] ?? []) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-Hans-CN"));
+  }, [entries, tags]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -371,20 +819,32 @@ export default function App() {
       setQuery: (value: string) => setQuery(value),
       filtered: () => filtered.map((item) => item.name),
       select: (index: number) => (filtered[index] ? selectEntry(filtered[index]) : false),
+      selectName: (name: string) => {
+        const hit = entries.find((item) => item.name === name);
+        if (hit) selectEntry(hit);
+        return Boolean(hit);
+      },
       preview: () => preview,
       folder: () => folder,
-      kind: (value: "all" | "doc" | "sheet" | "slide" | "pdf" | "other") => setKind(value),
+      kind: (value: "all" | "doc" | "sheet" | "slide" | "pdf" | "image" | "pin" | "other") => setKind(value),
+      pin: (path?: string) => {
+        const target = path ?? activePath;
+        if (target) togglePin(target);
+        return target;
+      },
+      pins: () => Array.from(pins),
       sort: (value: "time" | "name" | "size" | "chars") => toggleSort(value),
       open: () => openActive(),
       exportList: (path?: string) => exportList(path),
       move: (step: number) => moveActive(step),
     };
-  }, [entries, exportList, filtered, folder, moveActive, openActive, preview, scanFolder, selectEntry, toggleSort]);
+  }, [entries, exportList, filtered, folder, moveActive, openActive, pins, preview, scanFolder, selectEntry, togglePin, toggleSort]);
 
   const totalChars = useMemo(() => entries.reduce((sum, item) => sum + item.chars, 0), [entries]);
 
   useEffect(() => {
     setHitIndex(0);
+    setMdMode("doc");
   }, [query, activePath]);
 
   useEffect(() => {
@@ -405,8 +865,28 @@ export default function App() {
     [hitCount],
   );
 
+  const mdHtml = useMemo(
+    () => (active?.ext === "md" && mdMode === "doc" ? renderMarkdown(preview) : ""),
+    [active?.ext, mdMode, preview],
+  );
+
+  const preferredApp = useMemo(
+    () => (active ? apps.find((item) => prefs[active.ext] === item.id) ?? null : null),
+    [active, apps, prefs],
+  );
+  const recommendedApps = useMemo(
+    () => (active ? apps.filter((item) => item.exts.includes(active.ext)) : []),
+    [active, apps],
+  );
+  const otherApps = useMemo(() => {
+    const picked = new Set(recommendedApps.map((item) => item.id));
+    return apps.filter((item) => !picked.has(item.id));
+  }, [apps, recommendedApps]);
+
   moveRef.current = moveActive;
   openRef.current = openActive;
+  activePathRef.current = activePath;
+  folderRef.current = folder;
 
   return (
     <div className="app">
@@ -424,6 +904,16 @@ export default function App() {
         </div>
 
         <div className="topbar-actions">
+          <button className="ghost" onClick={() => setShowApps(true)} title="看看 Scrinium 认出了哪些软件">
+            联动 {apps.length}
+          </button>
+          <button
+            className="ghost theme-btn"
+            onClick={() => setTheme((value) => (value === "dark" ? "light" : "dark"))}
+            title={theme === "dark" ? "切换到浅色" : "切换到深色"}
+          >
+            {theme === "dark" ? "☀" : "☾"}
+          </button>
           <button className="primary" onClick={pickFolder} disabled={busy}>
             {busy ? "读取中…" : folder ? "换个文件夹" : "选择文件夹"}
           </button>
@@ -471,7 +961,11 @@ export default function App() {
             >
               {item.label}
               <span className="chip-count">
-                {item.key === "all" ? entries.length : entries.filter((entry) => kindOf(entry.ext) === item.key).length}
+                {item.key === "all"
+                  ? entries.length
+                  : item.key === "pin"
+                    ? entries.filter((entry) => pins.has(entry.path)).length
+                    : entries.filter((entry) => kindOf(entry.ext) === item.key).length}
               </span>
             </button>
           ))}
@@ -486,7 +980,114 @@ export default function App() {
         </div>
       </div>
 
+      {chosen.size > 1 ? (
+        <div className="batch-bar">
+          <span className="batch-count">已选 {chosen.size} 份</span>
+          {batchOpen ? (
+            <input
+              className="batch-input"
+              autoFocus
+              value={batchTag}
+              placeholder="标签名，回车应用到所选"
+              onChange={(event) => setBatchTag(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                event.preventDefault();
+                if (!batchTag.trim()) return;
+                for (const path of chosen) addTag(path, batchTag);
+                say(`已给 ${chosen.size} 份文档打上「${batchTag.trim()}」`);
+                setBatchTag("");
+                setBatchOpen(false);
+              }}
+            />
+          ) : (
+            <button className="ghost small" onClick={() => setBatchOpen(true)}>
+              批量打标签
+            </button>
+          )}
+          <button
+            className="ghost small"
+            onClick={() => void copyText(Array.from(chosen).join("\r\n"), `${chosen.size} 条路径`)}
+          >
+            复制路径
+          </button>
+          <button
+            className="ghost small"
+            onClick={() => {
+              setChosen(new Set());
+              setBatchOpen(false);
+              setBatchTag("");
+            }}
+          >
+            清除选择
+          </button>
+          <span className="batch-hint">Ctrl 点选 · Shift 连选</span>
+        </div>
+      ) : null}
+
       <main className="body">
+        {tree.length > 0 || allTags.length > 0 ? (
+          <nav className="tree" aria-label="目录树">
+            <div className="tree-head">目录</div>
+            <button className={`tree-row${dirFilter ? "" : " active"}`} onClick={() => pickDir("")}>
+              <span className="tree-name">全部文档</span>
+              <span className="tree-count">{entries.length}</span>
+            </button>
+            {tree.map(([dir, count]) => {
+              const depth = dir.split(" / ").length;
+              return (
+                <button
+                  key={dir}
+                  className={`tree-row${dirFilter === dir ? " active" : ""}`}
+                  style={{ paddingLeft: 10 + (depth - 1) * 14 }}
+                  onClick={() => pickDir(dir)}
+                  title={dir}
+                >
+                  <span className="tree-name">{dir.split(" / ").slice(-1)[0]}</span>
+                  <span className="tree-count">{count}</span>
+                </button>
+              );
+            })}
+            {hits.length > 0 ? (
+              <div className="hits">
+                <div className="tree-head">正文命中 {hits.length}</div>
+                {hits.map((hit) => (
+                  <button
+                    key={`${hit.path}-${hit.line}`}
+                    className="hit-row"
+                    onClick={() => {
+                      const entry = entries.find((item) => item.path === hit.path);
+                      if (entry) void selectEntry(entry);
+                    }}
+                    title={`${hit.path} · 第 ${hit.line} 行`}
+                  >
+                    <span className="hit-name">{hit.path.split(/[\\/]/).pop()}</span>
+                    <span className="hit-line">第 {hit.line} 行</span>
+                    <span className="hit-text">{hit.text}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {allTags.length > 0 ? (
+              <div className="hits tags-block">
+                <div className="tree-head">标签 · {allTags.length}</div>
+                <div className="tag-cloud">
+                  {allTags.map(([name, count]) => (
+                    <button
+                      key={name}
+                      className={`tag-chip${tagFilter === name ? " on" : ""}`}
+                      onClick={() => setTagFilter(tagFilter === name ? "" : name)}
+                      title={tagFilter === name ? "取消按这个标签筛选" : `只看带「${name}」的文档`}
+                    >
+                      {name}
+                      <span>{count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </nav>
+        ) : null}
         <section className="list" aria-label="文档列表">
           <div className="list-head">
             {([
@@ -538,14 +1139,52 @@ export default function App() {
               filtered.map((item) => (
                 <button
                   key={item.path}
-                  className={`row${item.path === activePath ? " active" : ""}`}
-                  onClick={() => selectEntry(item)}
+                  className={`row${item.path === activePath ? " active" : ""}${chosen.size > 1 && chosen.has(item.path) ? " chosen" : ""}`}
+                  onClick={(event) => {
+                    if (event.shiftKey && activePath) {
+                      const from = filtered.findIndex((row) => row.path === activePath);
+                      const to = filtered.findIndex((row) => row.path === item.path);
+                      if (from !== -1 && to !== -1) {
+                        const [a, b] = from <= to ? [from, to] : [to, from];
+                        setChosen(new Set(filtered.slice(a, b + 1).map((row) => row.path)));
+                        void selectEntry(item);
+                        return;
+                      }
+                    }
+                    if (event.ctrlKey || event.metaKey) {
+                      setChosen((previous) => {
+                        const next = new Set(previous);
+                        if (next.has(item.path)) next.delete(item.path);
+                        else next.add(item.path);
+                        return next;
+                      });
+                      void selectEntry(item);
+                      return;
+                    }
+                    setChosen(new Set([item.path]));
+                    void selectEntry(item);
+                  }}
                   onDoubleClick={openActive}
                   title={item.path}
                 >
                   <span className="row-name">
                     <span className={`ext ${EXT_TONE[item.ext] ?? "other"}`}>{item.ext || "?"}</span>
                     <span className="name-text">{item.name}</span>
+                    {pins.has(item.path) ? (
+                      <span className="pin-mark" title="已收藏">
+                        ★
+                      </span>
+                    ) : null}
+                    {(tags[item.path] ?? []).slice(0, 2).map((name) => (
+                      <span key={name} className="row-tag">
+                        {name}
+                      </span>
+                    ))}
+                    {relDir(item.path) ? (
+                      <span className="row-dir" title={relDir(item.path)}>
+                        {relDir(item.path)}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="row-type">{item.ext.toUpperCase()}</span>
                   <span className="row-size">{sizeText(item.size)}</span>
@@ -564,9 +1203,30 @@ export default function App() {
                   {active.name}
                 </div>
                 <div className="preview-meta">
-                  {active.ext.toUpperCase()} · {sizeText(active.size)} · {active.chars.toLocaleString()} 字
+                  {active.ext.toUpperCase()} · {sizeText(active.size)}
+                  {kindOf(active.ext) === "image" || active.chars === 0 ? "" : ` · ${active.chars.toLocaleString()} 字`}
                 </div>
                 <div className="preview-actions">
+                  {active.ext === "md" ? (
+                    <span className="seg" role="tablist" aria-label="预览方式">
+                      <button
+                        className={mdMode === "doc" ? "on" : ""}
+                        onClick={() => setMdMode("doc")}
+                        role="tab"
+                        aria-selected={mdMode === "doc"}
+                      >
+                        排版
+                      </button>
+                      <button
+                        className={mdMode === "raw" ? "on" : ""}
+                        onClick={() => setMdMode("raw")}
+                        role="tab"
+                        aria-selected={mdMode === "raw"}
+                      >
+                        原文
+                      </button>
+                    </span>
+                  ) : null}
                   {hitCount > 0 ? (
                     <span className="hit-nav">
                       <button className="ghost small" onClick={() => stepHit(-1)} title="上一处命中">
@@ -580,15 +1240,64 @@ export default function App() {
                       </button>
                     </span>
                   ) : null}
-                  <button className="primary small" onClick={openActive}>
-                    用系统程序打开
+                  <button className="ghost small pin-btn" onClick={() => togglePin(active.path)} title="收藏后在「收藏」里单独查看">
+                    {pins.has(active.path) ? "★" : "☆"}
                   </button>
-                  <button className="ghost small" onClick={revealActive}>
-                    在文件夹中显示
+                  <button className="ghost small" onClick={() => copyText(active.path, "路径")} title="复制完整路径">
+                    复制路径
+                  </button>
+                  {preview ? (
+                    <button className="ghost small" onClick={() => copyText(preview, "正文")} title="复制抽取出来的文字层">
+                      复制正文
+                    </button>
+                  ) : null}
+                  <button
+                    className="primary small"
+                    onClick={() => {
+                      if (preferredApp) void launchWith(preferredApp);
+                      else setPicker(true);
+                    }}
+                    title={preferredApp ? `用 ${preferredApp.name} 打开（可换）` : "从已识别的软件里选一个打开"}
+                  >
+                    {preferredApp ? `用 ${preferredApp.name} 打开` : "选择打开方式"}
+                  </button>
+                  <button className="ghost small" onClick={() => setPicker(true)} title="换一个软件打开">
+                    换
+                  </button>
+                  <button className="ghost small" onClick={revealActive} title="在文件夹中显示">
+                    显示位置
                   </button>
                 </div>
+                <div className="active-tags">
+                  {(tags[active.path] ?? []).map((name) => (
+                    <button key={name} className="tag-chip on" onClick={() => dropTag(active.path, name)} title="点一下去掉这个标签">
+                      {name} ×
+                    </button>
+                  ))}
+                  <input
+                    className="tag-input"
+                    value={tagInput}
+                    placeholder="加标签，回车确认"
+                    onChange={(event) => setTagInput(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return;
+                      event.preventDefault();
+                      addTag(active.path, tagInput);
+                      setTagInput("");
+                    }}
+                  />
+                </div>
               </header>
-              <div className="preview-text">{highlight(preview, query)}</div>
+              {active.ext && kindOf(active.ext) === "image" ? (
+                <div className="preview-image">
+                  <img src={convertFileSrc(active.path)} alt={active.name} />
+                  <span className="image-cap">图片预览 · {active.ext.toUpperCase()} · {sizeText(active.size)}</span>
+                </div>
+              ) : active.ext === "md" && mdMode === "doc" ? (
+                <div className="preview-doc" dangerouslySetInnerHTML={{ __html: mdHtml }} />
+              ) : (
+                <div className="preview-text">{highlight(preview, query)}</div>
+              )}
             </>
           ) : (
             <div className="preview-empty">
@@ -600,6 +1309,90 @@ export default function App() {
       </main>
 
       {notice ? <div className="notice">{notice}</div> : null}
+      {showApps ? (
+        <div className="sheet-veil" onClick={() => setShowApps(false)}>
+          <div className="sheet" onClick={(event) => event.stopPropagation()}>
+            <div className="sheet-head">
+              <strong>已识别的软件</strong>
+              <button className="ghost small" onClick={() => setShowApps(false)}>
+                关闭
+              </button>
+            </div>
+            <p className="sheet-sub">
+              Fangwork 下 {apps.length} 个软件已接进来。
+              {active ? `当前选中「${active.name}」，支持它的软件会把这份文档一起送过去。` : "点一行直接启动。"}
+            </p>
+            <div className="sheet-list">
+              {apps.map((item) => {
+                const carries = Boolean(active && item.exts.includes(active.ext));
+                return (
+                  <button
+                    key={item.id}
+                    className={carries ? "sheet-item carries" : "sheet-item"}
+                    onClick={() => {
+                      if (carries && active) {
+                        invoke("open_with", { exe: item.exe, path: active.path })
+                          .then(() => say(`已用 ${item.name} 打开`))
+                          .catch((error) => say(`打开失败：${String(error)}`));
+                        return;
+                      }
+                      invoke("launch_app", { exe: item.exe })
+                        .then(() => say(`已启动 ${item.name}`))
+                        .catch((error) => say(`启动失败：${String(error)}`));
+                    }}
+                    title={carries && active ? `${item.name} 打开 ${active.name}` : item.exe}
+                  >
+                    <span className="sheet-name">
+                      {item.name}
+                      {carries ? <em className="carry-tag">带上当前文档</em> : null}
+                    </span>
+                    <span className="sheet-ext">{item.exts.length > 0 ? item.exts.join(" · ") : "通用"}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {picker && active ? (
+        <div className="sheet-veil" onClick={() => setPicker(false)}>
+          <div className="sheet" onClick={(event) => event.stopPropagation()}>
+            <div className="sheet-head">
+              <strong>用哪个软件打开</strong>
+              <button className="ghost small" onClick={() => setPicker(false)}>
+                关闭
+              </button>
+            </div>
+            <p className="sheet-sub">
+              {active.name} · 已识别 Fangwork 下 {apps.length} 个软件，选完会记住这个扩展名的选择。
+            </p>
+            <div className="sheet-list">
+              {recommendedApps.length > 0 ? (
+                <div className="sheet-group">
+                  <span className="sheet-label">推荐</span>
+                  {recommendedApps.map((item) => (
+                    <button key={item.id} className="sheet-item" onClick={() => void launchWith(item)} title={item.exe}>
+                      <span className="sheet-name">{item.name}</span>
+                      <span className="sheet-ext">{item.exts.join(" · ")}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              {otherApps.length > 0 ? (
+                <div className="sheet-group">
+                  <span className="sheet-label">{recommendedApps.length > 0 ? "其他已识别软件" : "已识别软件"}</span>
+                  {otherApps.map((item) => (
+                    <button key={item.id} className="sheet-item" onClick={() => void launchWith(item)} title={item.exe}>
+                      <span className="sheet-name">{item.name}</span>
+                      <span className="sheet-ext">{item.exts.length > 0 ? item.exts.join(" · ") : "通用"}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
       {dropping ? (
         <div className="drop-veil">
           <div className="drop-box">松手收录这个文件夹</div>
@@ -608,3 +1401,6 @@ export default function App() {
     </div>
   );
 }
+
+
+

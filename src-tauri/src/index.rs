@@ -1,7 +1,10 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
@@ -76,8 +79,8 @@ pub fn extract_text(path: &Path) -> String {
     } else {
         String::new()
     };
-    if text.len() > 60000 {
-        text.truncate(60000);
+    if text.len() > 400_000 {
+        text.truncate(400_000);
     }
     text
 }
@@ -148,6 +151,134 @@ fn preview_of(text: &str) -> String {
     preview
 }
 
+const CACHE_VERSION: u32 = 2;
+const CACHE_TEXT_LIMIT: usize = 120_000;
+const CACHE_MAX_FILES: usize = 3000;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct CacheItem {
+    pub mtime: u64,
+    pub size: u64,
+    pub chars: u32,
+    pub preview: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Cache {
+    pub version: u32,
+    pub files: HashMap<String, CacheItem>,
+}
+
+fn cache_file() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Scrinium").join("index-cache.json")
+}
+
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+static CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn load_from_disk() -> Cache {
+    if let Ok(bytes) = fs::read(cache_file()) {
+        if let Ok(parsed) = serde_json::from_slice::<Cache>(&bytes) {
+            if parsed.version == CACHE_VERSION {
+                return parsed;
+            }
+        }
+    }
+    Cache {
+        version: CACHE_VERSION,
+        files: HashMap::new(),
+    }
+}
+
+pub fn cache() -> &'static Mutex<Cache> {
+    CACHE.get_or_init(|| Mutex::new(load_from_disk()))
+}
+
+pub fn save_cache() {
+    if !CACHE_DIRTY.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let bytes = {
+        let guard = match cache().lock() {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        match serde_json::to_vec(&*guard) {
+            Ok(value) => value,
+            Err(_) => return,
+        }
+    };
+    let file = cache_file();
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension("tmp");
+    if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &file);
+    }
+}
+
+fn stamp(meta: &fs::Metadata) -> (u64, u64) {
+    let seconds = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    (seconds, meta.len())
+}
+
+fn remember(path: &Path, meta: &fs::Metadata, text: &str) -> CacheItem {
+    let (mtime, size) = stamp(meta);
+    let item = CacheItem {
+        mtime,
+        size,
+        chars: text.chars().count() as u32,
+        preview: preview_of(text),
+        text: if text.len() <= CACHE_TEXT_LIMIT {
+            text.to_string()
+        } else {
+            text.chars().take(CACHE_TEXT_LIMIT).collect()
+        },
+    };
+    if let Ok(mut guard) = cache().lock() {
+        if guard.files.len() < CACHE_MAX_FILES || guard.files.contains_key(&path.to_string_lossy().to_string()) {
+            guard.files.insert(path.to_string_lossy().to_string(), item.clone());
+            CACHE_DIRTY.store(true, Ordering::SeqCst);
+        }
+    }
+    item
+}
+
+/// 取文件文字：命中缓存（mtime + size 未变）直接用，否则重新抽取并记入缓存。
+pub fn text_for(path: &Path) -> String {
+    let meta = match fs::metadata(path) {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let (mtime, size) = stamp(&meta);
+    let key = path.to_string_lossy().to_string();
+    if let Ok(guard) = cache().lock() {
+        if let Some(item) = guard.files.get(&key) {
+            if item.mtime == mtime && item.size == size {
+                return item.text.clone();
+            }
+        }
+    }
+    let text = extract_text(path);
+    remember(path, &meta, &text);
+    text
+}
+
 fn make_entry(path: &Path) -> Option<Entry> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -161,14 +292,9 @@ fn make_entry(path: &Path) -> Option<Entry> {
     if ext.is_empty() {
         return None;
     }
-    let text = extract_text(path);
+    let text = text_for(path);
     let chars = text.chars().count() as u32;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
+    let (modified, _) = stamp(&meta);
     Some(Entry {
         path: path.to_string_lossy().to_string(),
         name: path
@@ -222,5 +348,14 @@ pub fn scan(folder: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
     walk(folder, 0, &mut out);
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    let seen: std::collections::HashSet<String> = out.iter().map(|item| item.path.clone()).collect();
+    if let Ok(mut guard) = cache().lock() {
+        let before = guard.files.len();
+        guard.files.retain(|key, _| seen.contains(key));
+        if guard.files.len() != before {
+            CACHE_DIRTY.store(true, Ordering::SeqCst);
+        }
+    }
+    save_cache();
     out
 }

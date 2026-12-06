@@ -1,11 +1,90 @@
 //! Scrinium 本地文档库：扫描文件夹、抽取文本、预览与打开。
 //! 只读用户选择的目录，不复制、不移动、不改名任何文件。
 
+pub mod apps;
 mod index;
 pub mod mcp;
 
-use index::{extract_text, scan, Entry};
+use index::{scan, text_for, Entry};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use tauri::Emitter;
+
+static WATCHER: OnceLock<Mutex<Option<notify::RecommendedWatcher>>> = OnceLock::new();
+
+fn watcher_slot() -> &'static Mutex<Option<notify::RecommendedWatcher>> {
+    WATCHER.get_or_init(|| Mutex::new(None))
+}
+
+#[tauri::command]
+fn sibling_apps() -> Vec<apps::AppInfo> {
+    apps::discover()
+}
+
+#[tauri::command]
+fn open_with(exe: String, path: String) -> Result<(), String> {
+    let program = PathBuf::from(&exe);
+    if !program.is_file() {
+        return Err(format!("找不到这个程序：{exe}"));
+    }
+    if !Path::new(&path).exists() {
+        return Err(format!("文件不存在：{path}"));
+    }
+    std::process::Command::new(program)
+        .arg(&path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn launch_app(exe: String) -> Result<(), String> {
+    let program = PathBuf::from(&exe);
+    if !program.is_file() {
+        return Err(format!("找不到这个程序：{exe}"));
+    }
+    std::process::Command::new(program)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn take_open_request() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let index = args.iter().position(|item| item == "--open")?;
+    let target = args.get(index + 1)?.clone();
+    if Path::new(&target).exists() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+fn watch_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    use notify::{RecursiveMode, Watcher};
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!("不是有效文件夹：{path}"));
+    }
+    let mut slot = watcher_slot().lock().map_err(|error| error.to_string())?;
+    *slot = None;
+    let handle = app.clone();
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        if let Ok(event) = result {
+            if event.kind.is_create() || event.kind.is_modify() || event.kind.is_remove() {
+                let _ = handle.emit("scrinium://changed", ());
+            }
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    watcher
+        .watch(&dir, RecursiveMode::Recursive)
+        .map_err(|error| error.to_string())?;
+    *slot = Some(watcher);
+    Ok(())
+}
 
 #[tauri::command]
 fn scan_folder(path: String) -> Result<Vec<Entry>, String> {
@@ -26,7 +105,7 @@ fn read_text(path: String) -> Result<String, String> {
     if !file.is_file() {
         return Err(format!("文件不存在：{path}"));
     }
-    Ok(extract_text(file))
+    Ok(text_for(file))
 }
 
 #[tauri::command]
@@ -64,6 +143,12 @@ fn reveal_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    clipboard.set_text(text).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn write_text(path: String, content: String) -> Result<(), String> {
     let file = Path::new(&path);
     if let Some(parent) = file.parent() {
@@ -72,6 +157,64 @@ fn write_text(path: String, content: String) -> Result<(), String> {
         }
     }
     std::fs::write(file, content).map_err(|error| error.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct Hit {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+fn needles_of(terms: &[String]) -> Vec<String> {
+    terms
+        .iter()
+        .map(|item| item.to_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+#[tauri::command]
+fn search_hits(paths: Vec<String>, terms: Vec<String>, limit: usize) -> Vec<Hit> {
+    let needles = needles_of(&terms);
+    if needles.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Hit> = Vec::new();
+    for path in &paths {
+        if out.len() >= limit {
+            break;
+        }
+        let text = text_for(Path::new(path));
+        if text.is_empty() {
+            continue;
+        }
+        let low = text.to_lowercase();
+        if !needles.iter().all(|needle| low.contains(needle)) {
+            continue;
+        }
+        let mut taken = 0;
+        for (idx, line) in text.lines().enumerate() {
+            if taken >= 2 || out.len() >= limit {
+                break;
+            }
+            let lower = line.to_lowercase();
+            if !needles.iter().all(|needle| lower.contains(needle)) {
+                continue;
+            }
+            let mut snippet = line.trim().to_string();
+            if snippet.chars().count() > 110 {
+                snippet = snippet.chars().take(110).collect::<String>() + "…";
+            }
+            if snippet.is_empty() {
+                continue;
+            }
+            out.push(Hit { path: path.clone(), line: idx + 1, text: snippet });
+            taken += 1;
+        }
+    }
+    index::save_cache();
+    out
 }
 
 #[tauri::command]
@@ -84,14 +227,16 @@ fn search_texts(paths: Vec<String>, terms: Vec<String>) -> Vec<String> {
     if needles.is_empty() {
         return Vec::new();
     }
-    paths
+    let hits: Vec<String> = paths
         .iter()
         .filter(|path| {
-            let text = extract_text(Path::new(path)).to_lowercase();
+            let text = text_for(Path::new(path)).to_lowercase();
             needles.iter().all(|needle| text.contains(needle))
         })
         .cloned()
-        .collect()
+        .collect();
+    index::save_cache();
+    hits
 }
 
 pub fn run() {
@@ -103,8 +248,18 @@ pub fn run() {
             open_path,
             reveal_path,
             write_text,
-            search_texts
+            copy_text,
+            search_hits,
+            search_texts,
+            watch_folder,
+            sibling_apps,
+            open_with,
+            launch_app,
+            take_open_request
         ])
         .run(tauri::generate_context!())
         .expect("error while running Scrinium");
 }
+
+
+

@@ -113,6 +113,11 @@ fn tool_definitions() -> Value {
                 "properties": { "path": { "type": "string", "description": "文档绝对路径" } },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "scrinium_apps",
+            "description": "列出 Fangwork 下已识别的软件（名称、exe 路径、可处理的扩展名），用于判断某个文件该交给哪个软件打开。",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -201,6 +206,22 @@ fn call_tool(name: &str, arguments: &Value) -> Result<String, String> {
                 return Err(format!("文件不存在：{path}"));
             }
             Ok(extract_text(file))
+        }
+        "scrinium_apps" => {
+            let list = crate::apps::discover();
+            let rows: Vec<Value> = list
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "name": item.name,
+                        "exe": item.exe,
+                        "exts": item.exts
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string_pretty(&json!({ "count": rows.len(), "apps": rows }))
+                .unwrap_or_else(|_| "[]".to_string()))
         }
         other => Err(format!("未知工具：{other}")),
     }
