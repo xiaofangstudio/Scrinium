@@ -195,6 +195,63 @@ button {
   gap: 10px;
 }
 
+.query-history {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 18px;
+  overflow-x: auto;
+  background: #fbfdfb;
+  border-bottom: 1px solid var(--line);
+  font-size: 10.5px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.query-history > span {
+  flex: 0 0 auto;
+  margin-right: 2px;
+  letter-spacing: 0.04em;
+}
+
+.query-chip {
+  flex: 0 0 auto;
+  max-width: 180px;
+  padding: 3px 9px;
+  overflow: hidden;
+  color: #375344;
+  background: #eef7f2;
+  border: 1px solid #d7e9df;
+  border-radius: 11px;
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.query-chip:hover {
+  color: #1f3b2c;
+  border-color: #b6d7c5;
+  background: #e2f2e9;
+}
+
+.query-clear {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.query-clear:hover {
+  color: #8a3a2a;
+  border-color: #e5cfc6;
+  background: #fdf3ef;
+}
+
 .refresh {
   height: 20px;
   padding: 0 8px;
@@ -208,6 +265,18 @@ button {
 .refresh:hover {
   background: #eef7f2;
 }
+
+.dupe-open { border-color: #e6cf9a; color: #8a5a13; background: #fff9ea; }
+.dupe-open:hover { background: #fdf1d4; }
+.dupe-sheet { width: min(620px, 90vw); }
+.dupe-group { margin-bottom: 12px; }
+.dupe-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0 2px 5px; }
+.dupe-name { font-size: 12px; font-weight: 650; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dupe-meta { flex: 0 0 auto; font-size: 10.5px; color: var(--muted); }
+.dupe-row { height: 30px; margin-bottom: 4px; }
+.dupe-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+:root[data-theme="dark"] .dupe-open { background: #2d2617; border-color: #4d3f21; color: #e3c27b; }
+:root[data-theme="dark"] .dupe-open:hover { background: #3a301b; }
 
 .recent {
   display: flex;
@@ -956,7 +1025,9 @@ button {
   background: var(--card);
   overflow: auto;
 }
-.tree-head { font-size: 11px; letter-spacing: .08em; color: var(--muted); padding: 2px 6px 6px; text-transform: uppercase; }
+.tree-head { font-size: 11px; letter-spacing: .08em; color: var(--muted); padding: 2px 6px 6px; text-transform: uppercase; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hit-copy { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 10px; letter-spacing: 0; text-transform: none; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
+.hit-copy:hover { color: var(--text); background: var(--hover); }
 .tree-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   width: 100%; border: 0; background: transparent; cursor: pointer;

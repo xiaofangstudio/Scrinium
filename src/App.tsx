@@ -52,6 +52,25 @@ function dateText(seconds: number): string {
 }
 
 const RECENT_KEY = "scrinium.folders.v1";
+const QUERY_KEY = "scrinium.queries.v1";
+
+function loadQueries(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(QUERY_KEY) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length >= 2).slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+function saveQueries(next: string[]) {
+  try {
+    localStorage.setItem(QUERY_KEY, JSON.stringify(next));
+  } catch {
+    // 存储不可用时只影响历史记录，不影响搜索
+  }
+}
 
 function termsOf(query: string): string[] {
   return query
@@ -217,6 +236,7 @@ export default function App() {
   const [folder, setFolder] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
   const [query, setQuery] = useState("");
+  const [queryHistory, setQueryHistory] = useState<string[]>(loadQueries);
   const [kind, setKind] = useState<KindKey>(() => loadView().kind);
   const [sortKey, setSortKey] = useState<SortKey>(() => loadView().sortKey);
   const [sortDesc, setSortDesc] = useState(() => loadView().sortDesc);
@@ -248,6 +268,7 @@ export default function App() {
   const [apps, setApps] = useState<AppInfo[]>([]);
   const [picker, setPicker] = useState(false);
   const [showApps, setShowApps] = useState(false);
+  const [dupesOpen, setDupesOpen] = useState(false);
   const [prefs, setPrefs] = useState<Record<string, string>>(() => loadOpenPrefs());
   const [pendingOpen, setPendingOpen] = useState("");
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -270,6 +291,21 @@ export default function App() {
     window.clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(""), 2600);
   }, []);
+
+  const rememberQuery = useCallback((value: string) => {
+    const next = value.trim();
+    if (next.length < 2) return;
+    setQueryHistory((current) => {
+      const updated = [next, ...current.filter((item) => item !== next)].slice(0, 6);
+      saveQueries(updated);
+      return updated;
+    });
+  }, []);
+
+  const clearQueryHistory = () => {
+    setQueryHistory([]);
+    saveQueries([]);
+  };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -568,6 +604,25 @@ export default function App() {
   }, []);
 
   const active = useMemo(() => entries.find((item) => item.path === activePath) ?? null, [entries, activePath]);
+
+  const duplicateGroups = useMemo(() => {
+    const groups = new Map<string, Entry[]>();
+    entries.forEach((entry) => {
+      const key = `${entry.name.toLowerCase()}|${entry.size}`;
+      const list = groups.get(key) ?? [];
+      list.push(entry);
+      groups.set(key, list);
+    });
+    return [...groups.values()]
+      .filter((group) => group.length > 1)
+      .sort((a, b) => b.length - a.length || b[0].size - a[0].size);
+  }, [entries]);
+
+  const sizeText = (bytes: number) => {
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${bytes} B`;
+  };
 
   useEffect(() => {
     if (filtered.length === 0) return;
@@ -923,6 +978,10 @@ export default function App() {
               ref={searchRef}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") rememberQuery(query);
+              }}
+              onBlur={() => rememberQuery(query)}
               placeholder="按文件名、类型或正文片段筛选，空格分隔多个词"
               spellCheck={false}
             />
@@ -946,8 +1005,35 @@ export default function App() {
               刷新
             </button>
           ) : null}
+          {duplicateGroups.length > 0 ? (
+            <button className="refresh dupe-open" onClick={() => setDupesOpen(true)} title="按文件名和大小找出疑似重复的文档">
+              疑似重复 {duplicateGroups.length} 组
+            </button>
+          ) : null}
         </span>
       </div>
+
+      {query.trim() === "" && queryHistory.length > 0 ? (
+        <div className="query-history" aria-label="最近搜索">
+          <span>最近搜索</span>
+          {queryHistory.map((item) => (
+            <button
+              key={item}
+              className="query-chip"
+              onClick={() => {
+                setQuery(item);
+                searchRef.current?.focus();
+              }}
+              title={`搜索「${item}」`}
+            >
+              {item}
+            </button>
+          ))}
+          <button className="query-clear" onClick={clearQueryHistory} title="清空最近搜索">
+            清空
+          </button>
+        </div>
+      ) : null}
 
       <div className="toolbar">
         <div className="chips" role="tablist" aria-label="按类型筛选">
@@ -1050,7 +1136,21 @@ export default function App() {
             })}
             {hits.length > 0 ? (
               <div className="hits">
-                <div className="tree-head">正文命中 {hits.length}</div>
+                <div className="tree-head">
+                  正文命中 {hits.length}
+                  <button
+                    className="hit-copy"
+                    title="把全部命中路径、行号与片段复制到剪贴板"
+                    onClick={() =>
+                      void copyText(
+                        hits.map((hit) => `${hit.path} · 第 ${hit.line} 行\n${hit.text}`).join("\n\n"),
+                        "命中清单",
+                      )
+                    }
+                  >
+                    复制清单
+                  </button>
+                </div>
                 {hits.map((hit) => (
                   <button
                     key={`${hit.path}-${hit.line}`}
@@ -1350,6 +1450,45 @@ export default function App() {
                   </button>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {dupesOpen ? (
+        <div className="sheet-veil" onClick={() => setDupesOpen(false)}>
+          <div className="sheet dupe-sheet" onClick={(event) => event.stopPropagation()}>
+            <div className="sheet-head">
+              <strong>疑似重复 {duplicateGroups.length} 组</strong>
+              <button className="ghost small" onClick={() => setDupesOpen(false)}>
+                关闭
+              </button>
+            </div>
+            <p className="sheet-sub">
+              按「文件名 + 大小」归组，不会删除或移动任何文件；点一份直接跳到预览，自己确认后再处理。
+            </p>
+            <div className="sheet-list">
+              {duplicateGroups.map((group) => (
+                <div className="dupe-group" key={`${group[0].name}-${group[0].size}`}>
+                  <div className="dupe-head">
+                    <span className="dupe-name">{group[0].name}</span>
+                    <span className="dupe-meta">{sizeText(group[0].size)} · {group.length} 份</span>
+                  </div>
+                  {group.map((entry) => (
+                    <button
+                      className="sheet-item dupe-row"
+                      key={entry.path}
+                      onClick={() => {
+                        void selectEntry(entry);
+                        setDupesOpen(false);
+                      }}
+                      title={entry.path}
+                    >
+                      <span className="dupe-path">{folder ? entry.path.slice(folder.length + 1) : entry.path}</span>
+                      <span className="sheet-ext">{new Date(entry.modified * 1000).toLocaleDateString("zh-CN")}</span>
+                    </button>
+                  ))}
+                </div>
+              ))}
             </div>
           </div>
         </div>
