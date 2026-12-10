@@ -52,6 +52,7 @@ function dateText(seconds: number): string {
 }
 
 const RECENT_KEY = "scrinium.folders.v1";
+const PIN_KEY = "scrinium.pinned-folders.v1";
 const QUERY_KEY = "scrinium.queries.v1";
 
 function loadQueries(): string[] {
@@ -245,6 +246,32 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [recent, setRecent] = useState<string[]>(() => loadRecent());
+  const [pinned, setPinned] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(PIN_KEY);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string").slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+  const orderedRecent = useMemo(() => {
+    const pinnedSet = new Set(pinned);
+    const head = pinned.filter((item) => recent.includes(item));
+    const tail = recent.filter((item) => !pinnedSet.has(item));
+    return [...head, ...tail];
+  }, [pinned, recent]);
+  const toggleFolderPin = (path: string) => {
+    setPinned((current) => {
+      const next = current.includes(path) ? current.filter((item) => item !== path) : [path, ...current].slice(0, 6);
+      try {
+        window.localStorage.setItem(PIN_KEY, JSON.stringify(next));
+      } catch {
+        // 本地存储不可用时只在本次会话生效
+      }
+      return next;
+    });
+  };
   const [dropping, setDropping] = useState(false);
   const [hitIndex, setHitIndex] = useState(0);
   const [hitCount, setHitCount] = useState(0);
@@ -256,6 +283,7 @@ export default function App() {
   const [tagInput, setTagInput] = useState("");
   const [tagFilter, setTagFilter] = useState("");
   const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchTag, setBatchTag] = useState("");
   const [dirFilter, setDirFilter] = useState<string>(() => {
@@ -867,6 +895,36 @@ export default function App() {
     }
   }, [filtered, folder, query, say]);
 
+  const exportSheet = useCallback(async (fixedPath?: string) => {
+    if (filtered.length === 0) {
+      say("当前没有可导出的文档");
+      return;
+    }
+    const target = fixedPath ?? (await saveDialog({
+      title: "导出表格台账",
+      defaultPath: `scrinium-${folder.split(/[\\/]/).filter(Boolean).pop() ?? "全部"}.xlsx`,
+      filters: [{ name: "Excel 工作簿", extensions: ["xlsx"] }],
+    }));
+    if (typeof target !== "string" || !target) return;
+    const headers = ["名称", "类型", "大小", "字数", "修改时间", "目录", "标签", "置顶"];
+    const rows = filtered.map((item) => [
+      item.name,
+      item.ext.toUpperCase(),
+      sizeText(item.size),
+      String(item.chars),
+      dateText(item.modified),
+      relDir(item.path) || "根目录",
+      (tags[item.path] ?? []).join(" / "),
+      pins.has(item.path) ? "是" : "",
+    ]);
+    try {
+      await invoke("export_xlsx", { path: target, headers, rows });
+      say(`表格台账已导出：${target.split(/[\\/]/).pop()}`);
+    } catch (error) {
+      say(`导出失败：${String(error)}`);
+    }
+  }, [filtered, folder, pins, relDir, say, tags]);
+
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__scrinium = {
       scan: (path: string) => scanFolder(path),
@@ -891,11 +949,42 @@ export default function App() {
       sort: (value: "time" | "name" | "size" | "chars") => toggleSort(value),
       open: () => openActive(),
       exportList: (path?: string) => exportList(path),
+      exportSheet: (path?: string) => exportSheet(path),
       move: (step: number) => moveActive(step),
     };
   }, [entries, exportList, filtered, folder, moveActive, openActive, pins, preview, scanFolder, selectEntry, togglePin, toggleSort]);
 
   const totalChars = useMemo(() => entries.reduce((sum, item) => sum + item.chars, 0), [entries]);
+  const overview = useMemo(() => {
+    const byExt = new Map<string, { count: number; chars: number; bytes: number }>();
+    let bytes = 0;
+    for (const entry of entries) {
+      bytes += entry.size;
+      const key = entry.ext || "无扩展名";
+      const slot = byExt.get(key) ?? { count: 0, chars: 0, bytes: 0 };
+      slot.count += 1;
+      slot.chars += entry.chars;
+      slot.bytes += entry.size;
+      byExt.set(key, slot);
+    }
+    const kinds = Array.from(byExt.entries())
+      .sort((a, b) => b[1].count - a[1].count || b[1].bytes - a[1].bytes)
+      .slice(0, 6);
+    const heaviest = entries.slice().sort((a, b) => b.size - a.size).slice(0, 3);
+    const newest = entries.slice().sort((a, b) => b.modified - a.modified)[0] ?? null;
+    return { bytes, kinds, heaviest, newest };
+  }, [entries]);
+  const copyOverview = () => {
+    const lines = [
+      `Scrinium 概览 · ${folder || "未选择文件夹"}`,
+      `- 文档 ${entries.length} 份，共 ${sizeText(overview.bytes)}，约 ${totalChars.toLocaleString()} 字`,
+      `- 类型：${overview.kinds.map(([ext, item]) => `${ext} ${item.count}`).join(" / ") || "—"}`,
+      `- 最大：${overview.heaviest.map((item) => `${item.name} ${sizeText(item.size)}`).join(" / ") || "—"}`,
+      `- 最近更新：${overview.newest ? `${overview.newest.name} ${dateText(overview.newest.modified)}` : "—"}`,
+    ];
+    void copyText(lines.join("\r\n"), "概览");
+  };
+
 
   useEffect(() => {
     setHitIndex(0);
@@ -1005,6 +1094,24 @@ export default function App() {
               刷新
             </button>
           ) : null}
+          {folder ? (
+            <button
+              className={`refresh${pinned.includes(folder) ? " is-on" : ""}`}
+              onClick={() => toggleFolderPin(folder)}
+              title={pinned.includes(folder) ? "取消收藏这个目录" : "收藏这个目录，下次排在前面"}
+            >
+              {pinned.includes(folder) ? "★ 已收藏" : "☆ 收藏"}
+            </button>
+          ) : null}
+          {entries.length > 0 ? (
+            <button
+              className={`refresh${overviewOpen ? " is-on" : ""}`}
+              onClick={() => setOverviewOpen(!overviewOpen)}
+              title="看看这个文件夹的构成"
+            >
+              概览
+            </button>
+          ) : null}
           {duplicateGroups.length > 0 ? (
             <button className="refresh dupe-open" onClick={() => setDupesOpen(true)} title="按文件名和大小找出疑似重复的文档">
               疑似重复 {duplicateGroups.length} 组
@@ -1012,6 +1119,39 @@ export default function App() {
           ) : null}
         </span>
       </div>
+
+      {overviewOpen && entries.length > 0 ? (
+        <div className="overview-bar" aria-label="文件夹概览">
+          <div className="overview-block">
+            <span className="overview-label">类型</span>
+            <div className="overview-kinds">
+              {overview.kinds.map(([ext, item]) => (
+                <span key={ext} className="overview-kind">
+                  {ext}
+                  <em>{item.count}</em>
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="overview-block">
+            <span className="overview-label">最大</span>
+            <span className="overview-text">
+              {overview.heaviest.map((item) => `${item.name} ${sizeText(item.size)}`).join(" · ") || "—"}
+            </span>
+          </div>
+          <div className="overview-block">
+            <span className="overview-label">最近更新</span>
+            <span className="overview-text">
+              {overview.newest ? `${overview.newest.name} · ${dateText(overview.newest.modified)}` : "—"}
+            </span>
+          </div>
+          <div className="overview-actions">
+            <span className="overview-total">共 {sizeText(overview.bytes)}</span>
+            <button className="refresh" onClick={copyOverview} title="把这段概览复制成纯文本">复制概览</button>
+            <button className="refresh" onClick={() => setOverviewOpen(false)}>收起</button>
+          </div>
+        </div>
+      ) : null}
 
       {query.trim() === "" && queryHistory.length > 0 ? (
         <div className="query-history" aria-label="最近搜索">
@@ -1059,6 +1199,9 @@ export default function App() {
         <div className="toolbar-right">
           <button className="sort" onClick={() => exportList()} title="把当前列表导出为 Markdown 台账">
             导出台账
+          </button>
+          <button className="sort" onClick={() => void exportSheet()} title="把当前列表导出为 .xlsx，带筛选与列宽">
+            导出表格
           </button>
           <button className="sort" onClick={() => setSortDesc((desc) => !desc)} title="切换升序 / 降序">
             {sortLabel}
@@ -1225,11 +1368,24 @@ export default function App() {
                     {recent.length > 0 ? (
                       <div className="recent">
                         <span className="recent-label">最近收录</span>
-                        {recent.map((item) => (
-                          <button key={item} className="recent-item" onClick={() => scanFolder(item)} title={item}>
-                            {item.split(/[\\/]/).filter(Boolean).pop() ?? item}
-                          </button>
-                        ))}
+                        {orderedRecent.map((item) => {
+                          const pinnedHere = pinned.includes(item);
+                          return (
+                            <span key={item} className={`recent-slot${pinnedHere ? " pinned" : ""}`}>
+                              <button className="recent-item" onClick={() => scanFolder(item)} title={item}>
+                                {item.split(/[\\/]/).filter(Boolean).pop() ?? item}
+                              </button>
+                              <button
+                                className={`recent-pin${pinnedHere ? " on" : ""}`}
+                                onClick={() => toggleFolderPin(item)}
+                                title={pinnedHere ? "取消收藏这个目录" : "收藏这个目录，下次排在前面"}
+                                aria-label={pinnedHere ? "取消收藏目录" : "收藏目录"}
+                              >
+                                {pinnedHere ? "★" : "☆"}
+                              </button>
+                            </span>
+                          );
+                        })}
                       </div>
                     ) : null}
                   </>

@@ -218,6 +218,92 @@ fn search_hits(paths: Vec<String>, terms: Vec<String>, limit: usize) -> Vec<Hit>
 }
 
 #[tauri::command]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn column_name(mut index: usize) -> String {
+    let mut name = String::new();
+    loop {
+        name.insert(0, (b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    name
+}
+
+#[tauri::command]
+fn export_xlsx(path: String, headers: Vec<String>, rows: Vec<Vec<String>>) -> Result<(), String> {
+    use std::io::Write;
+
+    let widths: Vec<usize> = headers.iter().map(|_| 22).collect();
+    let mut sheet = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    );
+    sheet.push_str("<cols>");
+    for (index, width) in widths.iter().enumerate() {
+        sheet.push_str(&format!(
+            "<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>",
+            index + 1,
+            index + 1,
+            width
+        ));
+    }
+    sheet.push_str("</cols><sheetData>");
+    let mut write_row = |values: &[String], row_index: usize, sheet: &mut String| {
+        sheet.push_str(&format!("<row r=\"{}\">", row_index));
+        for (col, value) in values.iter().enumerate() {
+            let text = xml_escape(value);
+            sheet.push_str(&format!(
+                "<c r=\"{}{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                column_name(col),
+                row_index,
+                text
+            ));
+        }
+        sheet.push_str("</row>");
+    };
+    write_row(&headers, 1, &mut sheet);
+    for (offset, row) in rows.iter().enumerate() {
+        write_row(row, offset + 2, &mut sheet);
+    }
+    sheet.push_str("</sheetData><autoFilter ref=\"A1:");
+    sheet.push_str(&column_name(headers.len().saturating_sub(1)));
+    sheet.push_str(&format!("{}\"/></worksheet>", rows.len() + 1));
+
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"台账\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+    let workbook_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>";
+
+    let file = std::fs::File::create(&path).map_err(|error| format!("创建文件失败：{error}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let parts: [(&str, &str); 5] = [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("xl/workbook.xml", workbook),
+        ("xl/_rels/workbook.xml.rels", workbook_rels),
+        ("xl/worksheets/sheet1.xml", sheet.as_str()),
+    ];
+    for (name, body) in parts {
+        zip.start_file(name, options)
+            .map_err(|error| format!("写入压缩包失败：{error}"))?;
+        zip.write_all(body.as_bytes())
+            .map_err(|error| format!("写入内容失败：{error}"))?;
+    }
+    zip.finish().map_err(|error| format!("收尾失败：{error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn search_texts(paths: Vec<String>, terms: Vec<String>) -> Vec<String> {
     let needles: Vec<String> = terms
         .iter()
@@ -251,6 +337,7 @@ pub fn run() {
             copy_text,
             search_hits,
             search_texts,
+            export_xlsx,
             watch_folder,
             sibling_apps,
             open_with,

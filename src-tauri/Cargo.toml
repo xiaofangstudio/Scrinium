@@ -1,6 +1,6 @@
 [package]
 name = "scrinium"
-version = "1.9.0"
+version = "2.2.0"
 description = "Scrinium - 小方工作室本地文档库"
 authors = ["小方工作室"]
 license = "MIT"
